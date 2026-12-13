@@ -85,7 +85,7 @@ def add_test_result(
                 avg_latency_ms,
                 avg_jitter_ms,
                 max_jitter_ms,
-                int(ad_block) if ad_block is not None else None,
+                int(ad_block) if ad_block is not None else None, # face conversie automat la null
                 int(hijack) if hijack is not None else None,
                 int(dnssec_valid) if dnssec_valid is not None else None,
                 int(tcp_port_53) if tcp_port_53 is not None else None,

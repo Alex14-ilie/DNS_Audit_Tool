@@ -1,5 +1,6 @@
 import csv
 import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
 from PySide6.QtCore import Qt, QThread, Signal
@@ -277,7 +278,7 @@ QCheckBox {
     color: #cbd5e1;
 }
 
-QCheckBox::indicator {
+QCheckBox::indicator, QTableWidget::indicator {
     width: 16px;
     height: 16px;
     border-radius: 4px;
@@ -285,7 +286,7 @@ QCheckBox::indicator {
     background-color: #0f172a;
 }
 
-QCheckBox::indicator:checked {
+QCheckBox::indicator:checked, QTableWidget::indicator:checked {
     background-color: #2563eb;
     border-color: #3b82f6;
 }
@@ -381,11 +382,13 @@ class ScrapeWorker(QThread):
 class BenchmarkWorker(QThread):
     progress = Signal(int, int, str)
     server_done = Signal(dict, list)
+    server_error = Signal(dict, str)
     finished_all = Signal(bool)
 
-    def __init__(self, servers: list[dict]):
+    def __init__(self, servers: list[dict], max_workers: int = 10):
         super().__init__()
         self.servers = servers
+        self.max_workers = max_workers
         self._stop_requested = False
 
     def stop(self):
@@ -393,19 +396,40 @@ class BenchmarkWorker(QThread):
 
     def run(self):
         total = len(self.servers)
-        for idx, server in enumerate(self.servers, start=1):
-            if self._stop_requested:
-                self.finished_all.emit(True)
-                return
+        workers = min(self.max_workers, total)
+        self.progress.emit(0, total, f"Testare în paralel ({workers} thread-uri)...")
 
-            label = f"{server['ip']} ({server['region']})"
-            self.progress.emit(idx, total, label)
+        executor = ThreadPoolExecutor(max_workers=workers)
+        futures = {
+            executor.submit(dns_test.all_check, server["ip"]): server
+            for server in self.servers
+        }
 
-            result = dns_test.all_check(server["ip"])
-            db.add_test_result(server["id_server"], *result)
-            self.server_done.emit(server, result)
+        completed = 0
+        cancelled = False
+        try:
+            for future in as_completed(futures):
+                if self._stop_requested:
+                    cancelled = True
+                    for f in futures:
+                        f.cancel()
+                    break
 
-        self.finished_all.emit(False)
+                server = futures[future]
+                completed += 1
+                label = f"{server['ip']} ({server['region']})"
+                self.progress.emit(completed, total, label)
+
+                try:
+                    result = future.result()
+                    db.add_test_result(server["id_server"], *result)
+                    self.server_done.emit(server, result)
+                except Exception as e:
+                    self.server_error.emit(server, str(e))
+        finally:
+            executor.shutdown(wait=not cancelled, cancel_futures=cancelled)
+
+        self.finished_all.emit(cancelled)
 
 
 # ---------------------------------------------------------------------------
@@ -774,28 +798,61 @@ class DNSAuditApp(QMainWindow):
         btn_add_manual = QPushButton("Adaugă server")
         btn_add_manual.clicked.connect(self.add_manual_server)
 
-        btn_delete_srv = QPushButton("Șterge selectat")
-        btn_delete_srv.setObjectName("BtnDanger")
-        btn_delete_srv.clicked.connect(self.delete_selected_server)
-
         add_bar.addWidget(self.manual_ip, stretch=1)
         add_bar.addWidget(self.manual_region, stretch=1)
         add_bar.addWidget(self.manual_ref)
         add_bar.addWidget(btn_add_manual)
-        add_bar.addWidget(btn_delete_srv)
         layout.addLayout(add_bar)
 
-        # Servers table
-        cols = ["ID Server", "IP", "Regiune / Nume", "Tip Server"]
+        # Bulk selection & multi-delete bar
+        bulk_bar = QHBoxLayout()
+        bulk_bar.setSpacing(8)
+
+        btn_sel_all = QPushButton("Bifează toate")
+        btn_sel_all.setObjectName("BtnSecondary")
+        btn_sel_all.clicked.connect(lambda: self._set_servers_checked("all"))
+
+        btn_sel_scraped = QPushButton("Bifează doar Scraping")
+        btn_sel_scraped.setObjectName("BtnSecondary")
+        btn_sel_scraped.clicked.connect(lambda: self._set_servers_checked("scraped"))
+
+        btn_sel_none = QPushButton("Debifează toate")
+        btn_sel_none.setObjectName("BtnSecondary")
+        btn_sel_none.clicked.connect(lambda: self._set_servers_checked("none"))
+
+        self.lbl_checked_count = QLabel("0 bifate")
+        self.lbl_checked_count.setStyleSheet("color: #94a3b8; font-weight: 600;")
+
+        self.btn_delete_srv = QPushButton("Șterge bifate")
+        self.btn_delete_srv.setObjectName("BtnDanger")
+        self.btn_delete_srv.setEnabled(False)
+        self.btn_delete_srv.clicked.connect(self.delete_checked_servers)
+
+        bulk_bar.addWidget(btn_sel_all)
+        bulk_bar.addWidget(btn_sel_scraped)
+        bulk_bar.addWidget(btn_sel_none)
+        bulk_bar.addStretch()
+        bulk_bar.addWidget(self.lbl_checked_count)
+        bulk_bar.addWidget(self.btn_delete_srv)
+        layout.addLayout(bulk_bar)
+
+        # Servers table (column 0 = checkbox)
+        cols = ["✓", "ID Server", "IP", "Regiune / Nume", "Tip Server"]
         self.servers_table = QTableWidget(0, len(cols))
         self.servers_table.setHorizontalHeaderLabels(cols)
         self.servers_table.setAlternatingRowColors(True)
         self.servers_table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.servers_table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.servers_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.servers_table.setSortingEnabled(True)
         self.servers_table.verticalHeader().setVisible(False)
-        self.servers_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+
+        srv_hdr = self.servers_table.horizontalHeader()
+        srv_hdr.setSectionResizeMode(0, QHeaderView.Fixed)
+        self.servers_table.setColumnWidth(0, 44)
+        for col_idx in range(1, len(cols)):
+            srv_hdr.setSectionResizeMode(col_idx, QHeaderView.Stretch)
+
+        self.servers_table.itemChanged.connect(self._on_server_check_changed)
 
         layout.addWidget(self.servers_table, stretch=1)
         return tab
@@ -916,12 +973,14 @@ class DNSAuditApp(QMainWindow):
         self.progress_bar.setValue(0)
 
         label = "servere de referință" if is_reference else "servere din scraping"
+        workers = min(10, len(servers))
         self.set_status("Benchmark în curs...", "#3b82f6")
-        self.log(f"Pornire benchmark pe {len(servers)} {label}...")
+        self.log(f"Pornire benchmark pe {len(servers)} {label} ({workers} thread-uri în paralel)...")
 
-        self.benchmark_worker = BenchmarkWorker(servers)
+        self.benchmark_worker = BenchmarkWorker(servers, max_workers=10)
         self.benchmark_worker.progress.connect(self._on_bench_progress)
         self.benchmark_worker.server_done.connect(self._on_bench_server_done)
+        self.benchmark_worker.server_error.connect(self._on_bench_server_error)
         self.benchmark_worker.finished_all.connect(self._on_bench_finished)
         self.benchmark_worker.start()
 
@@ -929,11 +988,14 @@ class DNSAuditApp(QMainWindow):
         if self.benchmark_worker and self.benchmark_worker.isRunning():
             self.benchmark_worker.stop()
             self.btn_stop.setEnabled(False)
-            self.lbl_progress.setText("Oprire după serverul curent...")
-            self.log("Oprire solicitată — se așteaptă finalizarea serverului curent...")
+            self.lbl_progress.setText("Oprire benchmark...")
+            self.log("Oprire solicitată — se anulează task-urile rămase...")
 
     def _on_bench_progress(self, current: int, total: int, label: str):
-        self.lbl_progress.setText(f"[{current}/{total}] Testare {label}...")
+        if current == 0:
+            self.lbl_progress.setText(label)
+        else:
+            self.lbl_progress.setText(f"[{current}/{total}] Finalizat {label}")
 
     def _on_bench_server_done(self, server: dict, result: list):
         self.progress_bar.setValue(self.progress_bar.value() + 1)
@@ -945,7 +1007,12 @@ class DNSAuditApp(QMainWindow):
             )
         else:
             self.log(f"✗ {server['ip']} ({server['region']}) — OFFLINE / timeout")
-        self.refresh_all_views()
+        self.populate_results_table()
+        self.update_kpis()
+
+    def _on_bench_server_error(self, server: dict, err: str):
+        self.progress_bar.setValue(self.progress_bar.value() + 1)
+        self.log(f"! Eroare la testarea {server['ip']} ({server['region']}): {err}")
 
     def _on_bench_finished(self, cancelled: bool):
         self.set_busy(False)
@@ -1125,10 +1192,16 @@ class DNSAuditApp(QMainWindow):
 
     def populate_servers_table(self):
         servers = db.get_all_servers()
+        self.servers_table.blockSignals(True)
         self.servers_table.setSortingEnabled(False)
         self.servers_table.setRowCount(len(servers))
 
         for row_idx, s in enumerate(servers):
+            chk_item = SortableTableItem("", 0)
+            chk_item.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            chk_item.setCheckState(Qt.Unchecked)
+            chk_item.setData(Qt.UserRole, s["is_reference"])
+
             id_item = SortableTableItem(str(s["id_server"]), s["id_server"])
             id_item.setTextAlignment(Qt.AlignCenter)
             ip_item = SortableTableItem(s["ip"], s["ip"])
@@ -1139,12 +1212,15 @@ class DNSAuditApp(QMainWindow):
             tip_item.setTextAlignment(Qt.AlignCenter)
             tip_item.setForeground(QColor("#38bdf8") if s["is_reference"] else QColor("#94a3b8"))
 
-            self.servers_table.setItem(row_idx, 0, id_item)
-            self.servers_table.setItem(row_idx, 1, ip_item)
-            self.servers_table.setItem(row_idx, 2, reg_item)
-            self.servers_table.setItem(row_idx, 3, tip_item)
+            self.servers_table.setItem(row_idx, 0, chk_item)
+            self.servers_table.setItem(row_idx, 1, id_item)
+            self.servers_table.setItem(row_idx, 2, ip_item)
+            self.servers_table.setItem(row_idx, 3, reg_item)
+            self.servers_table.setItem(row_idx, 4, tip_item)
 
         self.servers_table.setSortingEnabled(True)
+        self.servers_table.blockSignals(False)
+        self._update_checked_servers_count()
 
     def update_kpis(self):
         all_servers = db.get_all_servers()
@@ -1297,26 +1373,73 @@ class DNSAuditApp(QMainWindow):
         self.log(f"Adăugat manual serverul {ip} ({region}).")
         self.refresh_all_views()
 
-    def delete_selected_server(self):
-        selected = self.servers_table.selectedItems()
-        if not selected:
-            QMessageBox.information(self, "Nicio selecție", "Selectează un server din tabel pentru a-l șterge.")
+    def _on_server_check_changed(self, item: QTableWidgetItem):
+        if item.column() == 0:
+            item.sort_value = 1 if item.checkState() == Qt.Checked else 0
+            self._update_checked_servers_count()
+
+    def _set_servers_checked(self, mode: str):
+        was_sorting = self.servers_table.isSortingEnabled()
+        self.servers_table.setSortingEnabled(False)
+        self.servers_table.blockSignals(True)
+        for row in range(self.servers_table.rowCount()):
+            chk_item = self.servers_table.item(row, 0)
+            if chk_item is None:
+                continue
+            is_ref = bool(chk_item.data(Qt.UserRole))
+            if mode == "all":
+                checked = True
+            elif mode == "scraped":
+                checked = not is_ref
+            else:
+                checked = False
+            chk_item.setCheckState(Qt.Checked if checked else Qt.Unchecked)
+            chk_item.sort_value = 1 if checked else 0
+        self.servers_table.blockSignals(False)
+        self.servers_table.setSortingEnabled(was_sorting)
+        self._update_checked_servers_count()
+
+    def _get_checked_servers(self) -> list[tuple[int, str, str]]:
+        checked = []
+        for row in range(self.servers_table.rowCount()):
+            chk_item = self.servers_table.item(row, 0)
+            if chk_item and chk_item.checkState() == Qt.Checked:
+                id_server = int(self.servers_table.item(row, 1).text())
+                ip = self.servers_table.item(row, 2).text()
+                region = self.servers_table.item(row, 3).text()
+                checked.append((id_server, ip, region))
+        return checked
+
+    def _update_checked_servers_count(self):
+        count = len(self._get_checked_servers())
+        self.lbl_checked_count.setText(f"{count} bifate")
+        self.btn_delete_srv.setEnabled(count > 0)
+        self.btn_delete_srv.setText(f"Șterge bifate ({count})" if count > 0 else "Șterge bifate")
+
+    def delete_checked_servers(self):
+        checked = self._get_checked_servers()
+        if not checked:
+            QMessageBox.information(self, "Nicio selecție", "Bifează cel puțin un server din tabel pentru a-l șterge.")
             return
 
-        row = selected[0].row()
-        id_server = int(self.servers_table.item(row, 0).text())
-        ip = self.servers_table.item(row, 1).text()
-        region = self.servers_table.item(row, 2).text()
+        if len(checked) == 1:
+            _, ip, region = checked[0]
+            prompt = f"Ștergi serverul {ip} ({region}) și toate rezultatele lui din baza de date?"
+        else:
+            preview = "\n".join(f"• {ip} ({region})" for _, ip, region in checked[:8])
+            extra = f"\n... și încă {len(checked) - 8} servere." if len(checked) > 8 else ""
+            prompt = f"Ștergi cele {len(checked)} servere bifate și toate rezultatele lor din baza de date?\n\n{preview}{extra}"
 
         confirm = QMessageBox.question(
             self,
             "Confirmare ștergere",
-            f"Ștergi serverul {ip} ({region}) și toate rezultatele lui din baza de date?",
+            prompt,
             QMessageBox.Yes | QMessageBox.No,
         )
         if confirm == QMessageBox.Yes:
-            db.delete_server(id_server)
-            self.log(f"Șters serverul {ip} ({region}) din baza de date.")
+            for id_server, _, _ in checked:
+                db.delete_server(id_server)
+            self.log(f"Șterse {len(checked)} servere din baza de date.")
             self.refresh_all_views()
 
     def export_csv(self):

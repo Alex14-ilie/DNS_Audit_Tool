@@ -46,7 +46,3 @@ def get_regions()-> dict :
         return regions_dict
     else:
         raise Exception(f'Error at region scraping , ERROR CODE : {r.status_code}')
-
-# --test functions output--
-# print(get_regions())
-# print(get_ips(10,'/nameserver/pf.html'))

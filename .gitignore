@@ -1,4 +1,7 @@
 .venv/
-_pycache_/
+__pycache__/
+*.pyc
 *.sqlite3
+*.db
+*.csv
 .idea/

@@ -65,7 +65,7 @@ def ad_block_check(ip : str) -> bool | None:
                 sw=0
             if sw==1:
                 return False
-        except resolver.NXDOMAIN,resolver.NoAnswer:
+        except (resolver.NXDOMAIN,resolver.NoAnswer):
             continue
         except resolver.NoNameservers as e:
             if 'REFUSED' in str(e):
@@ -94,7 +94,7 @@ def hijack_check(ip : str) -> bool | None:
 def dnssec_check(ip : str) -> bool | None:
 # conventia e ca eroare returnata la un DNSSEC invalid sa fie SERVFAIL
 
-    q = message.make_query("cloudflare.com", "A", want_dnssec=True)
+    q = message.make_query("iana.org", "A", want_dnssec=True)
     try:
         (r,_) = query.udp_with_fallback(q, ip, timeout=1.5) # nu face retry automat,_ spune daca a folosit tcp ca fallback
         if rcode.to_text(r.rcode())=='NOERROR' and 'AD' in flags.to_text(r.flags).split():
@@ -141,6 +141,3 @@ def all_check(ip : str) -> list:
     else:
          return [False,None,None,None,None,None,None,None]
 
-
-# print(latency_jitter('1.1.1.1'))
-# print(ad_block_check('94.140.15.15')) #AdGuard DNS IP
